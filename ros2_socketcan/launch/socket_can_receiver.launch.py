@@ -15,17 +15,104 @@
 # Co-developed by Tier IV, Inc. and Apex.AI, Inc.
 
 
+import threading
+import time
+
 from launch import LaunchDescription
-from launch.actions import (DeclareLaunchArgument, EmitEvent,
-                            RegisterEventHandler)
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.conditions import IfCondition, UnlessCondition
-from launch.event_handlers import OnProcessStart
-from launch.events import matches_action
+import launch.logging
 from launch.substitutions import LaunchConfiguration, TextSubstitution
 from launch_ros.actions import LifecycleNode
-from launch_ros.event_handlers import OnStateTransition
-from launch_ros.events.lifecycle import ChangeState
-from lifecycle_msgs.msg import Transition
+from launch_ros.ros_adapters import get_ros_node
+from lifecycle_msgs.msg import State, Transition
+from lifecycle_msgs.srv import ChangeState, GetState
+
+# The lifecycle transitions are driven by polling get_state and calling change_state with a
+# timeout, instead of chaining them on transition events. A transition event, and a service
+# response, can be lost when the node handles a request before it has discovered the readers
+# of this launch process, which happens when many processes start at once. An event-driven
+# chain then never requests the activation, and the node silently stays inactive. Reading
+# the state back before each step makes the sequence recover from such a loss.
+CALL_TIMEOUT_SEC = 1.0  # how long to wait for one service response
+POLL_INTERVAL_SEC = 0.2  # interval between get_state polls
+RESEND_INTERVAL_SEC = 5.0  # the same transition is not requested again within this time
+REPORT_INTERVAL_SEC = 10.0  # interval of the warning while the goal state is not reached
+
+
+def _call(client, request, timeout_sec):
+    """Call a service and return the response, or None if it did not arrive in time."""
+    if not client.service_is_ready():
+        return None
+    done = threading.Event()
+    future = client.call_async(request)
+    future.add_done_callback(lambda _: done.set())
+    if not done.wait(timeout_sec):
+        client.remove_pending_request(future)
+        return None
+    try:
+        return future.result()
+    except Exception:  # noqa: B902
+        return None
+
+
+def _drive_lifecycle(context, node_name, get_state, change_state, goal):
+    """Request transitions until the node reaches the goal state or the launch shuts down."""
+    logger = launch.logging.get_logger('ros2_socketcan.lifecycle')
+    next_transition = {State.PRIMARY_STATE_UNCONFIGURED: Transition.TRANSITION_CONFIGURE}
+    if goal == State.PRIMARY_STATE_ACTIVE:
+        next_transition[State.PRIMARY_STATE_INACTIVE] = Transition.TRANSITION_ACTIVATE
+    last_sent = {}
+    started = last_report = time.monotonic()
+
+    while not context.is_shutdown:
+        response = _call(get_state, GetState.Request(), CALL_TIMEOUT_SEC)
+        state = response.current_state.id if response is not None else None
+        label = response.current_state.label if response is not None else 'no response'
+        now = time.monotonic()
+
+        if state == goal:
+            logger.info("'{}' reached '{}' in {:.1f}s".format(node_name, label, now - started))
+            return
+        if state == State.PRIMARY_STATE_FINALIZED:
+            logger.error("'{}' is finalized, giving up".format(node_name))
+            return
+
+        transition_id = next_transition.get(state)
+        if (
+            transition_id is not None and
+            now - last_sent.get(transition_id, float('-inf')) >= RESEND_INTERVAL_SEC
+        ):
+            last_sent[transition_id] = now
+            request = ChangeState.Request()
+            request.transition.id = transition_id
+            result = _call(change_state, request, CALL_TIMEOUT_SEC)
+            if result is not None and not result.success:
+                logger.warning(
+                    "'{}' did not accept transition {}".format(node_name, transition_id))
+            # Whatever happened to the response, read the state again to decide the next step.
+            continue
+
+        if now - last_report >= REPORT_INTERVAL_SEC:
+            last_report = now
+            logger.warning(
+                "'{}' is still '{}' after {:.0f}s".format(node_name, label, now - started))
+        time.sleep(POLL_INTERVAL_SEC)
+
+
+def _start_lifecycle_poller(context, node_action):
+    """Start a thread that brings the lifecycle node to the state the launch arguments ask."""
+    node_name = node_action.node_name
+    ros_node = get_ros_node(context)
+    get_state = ros_node.create_client(GetState, '{}/get_state'.format(node_name))
+    change_state = ros_node.create_client(ChangeState, '{}/change_state'.format(node_name))
+    auto_activate = IfCondition(LaunchConfiguration('auto_activate')).evaluate(context)
+    goal = State.PRIMARY_STATE_ACTIVE if auto_activate else State.PRIMARY_STATE_INACTIVE
+    threading.Thread(
+        target=_drive_lifecycle,
+        args=(context, node_name, get_state, change_state, goal),
+        daemon=True,
+    ).start()
 
 
 def generate_launch_description():
@@ -47,36 +134,11 @@ def generate_launch_description():
                     ('from_can_bus_fd', LaunchConfiguration('from_can_bus_topic'))],
         output='screen')
 
-    socket_can_receiver_configure_event_handler = RegisterEventHandler(
-        event_handler=OnProcessStart(
-            target_action=socket_can_receiver_node,
-            on_start=[
-                EmitEvent(
-                    event=ChangeState(
-                        lifecycle_node_matcher=matches_action(socket_can_receiver_node),
-                        transition_id=Transition.TRANSITION_CONFIGURE,
-                    ),
-                ),
-            ],
-        ),
+    # Configures the node, and activates it unless auto_activate is false.
+    socket_can_receiver_lifecycle_poller = OpaqueFunction(
+        function=_start_lifecycle_poller,
+        args=[socket_can_receiver_node],
         condition=IfCondition(LaunchConfiguration('auto_configure')),
-    )
-
-    socket_can_receiver_activate_event_handler = RegisterEventHandler(
-        event_handler=OnStateTransition(
-            target_lifecycle_node=socket_can_receiver_node,
-            start_state='configuring',
-            goal_state='inactive',
-            entities=[
-                EmitEvent(
-                    event=ChangeState(
-                        lifecycle_node_matcher=matches_action(socket_can_receiver_node),
-                        transition_id=Transition.TRANSITION_ACTIVATE,
-                    ),
-                ),
-            ],
-        ),
-        condition=IfCondition(LaunchConfiguration('auto_activate')),
     )
 
     return LaunchDescription([
@@ -119,6 +181,5 @@ def generate_launch_description():
         DeclareLaunchArgument('from_can_bus_topic', default_value='from_can_bus',
                               condition=UnlessCondition(LaunchConfiguration('enable_can_fd'))),
         socket_can_receiver_node,
-        socket_can_receiver_configure_event_handler,
-        socket_can_receiver_activate_event_handler,
+        socket_can_receiver_lifecycle_poller,
     ])
