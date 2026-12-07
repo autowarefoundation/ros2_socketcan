@@ -56,12 +56,9 @@ def _call(client, request, timeout_sec):
         return None
 
 
-def _drive_lifecycle(context, node_name, get_state, change_state, goal):
+def _drive_lifecycle(context, node_name, get_state, change_state, transitions, goal):
     """Request transitions until the node reaches the goal state or the launch shuts down."""
     logger = launch.logging.get_logger('ros2_socketcan.lifecycle')
-    next_transition = {State.PRIMARY_STATE_UNCONFIGURED: Transition.TRANSITION_CONFIGURE}
-    if goal == State.PRIMARY_STATE_ACTIVE:
-        next_transition[State.PRIMARY_STATE_INACTIVE] = Transition.TRANSITION_ACTIVATE
     last_sent = {}
     started = last_report = time.monotonic()
 
@@ -78,7 +75,7 @@ def _drive_lifecycle(context, node_name, get_state, change_state, goal):
             logger.error("'{}' is finalized, giving up".format(node_name))
             return
 
-        transition_id = next_transition.get(state)
+        transition_id = transitions.get(state)
         if (
             transition_id is not None and
             now - last_sent.get(transition_id, float('-inf')) >= RESEND_INTERVAL_SEC
@@ -93,7 +90,9 @@ def _drive_lifecycle(context, node_name, get_state, change_state, goal):
             # Whatever happened to the response, read the state again to decide the next step.
             continue
 
-        if now - last_report >= REPORT_INTERVAL_SEC:
+        # With auto_configure off, an unconfigured node is waiting for its user: not a problem.
+        idle = state == State.PRIMARY_STATE_UNCONFIGURED and transition_id is None
+        if not idle and now - last_report >= REPORT_INTERVAL_SEC:
             last_report = now
             logger.warning(
                 "'{}' is still '{}' after {:.0f}s".format(node_name, label, now - started))
@@ -101,16 +100,27 @@ def _drive_lifecycle(context, node_name, get_state, change_state, goal):
 
 
 def _start_lifecycle_poller(context, node_action):
-    """Start a thread that brings the lifecycle node to the state the launch arguments ask."""
+    """Start a thread that applies the transitions the launch arguments ask for."""
+    auto_configure = IfCondition(LaunchConfiguration('auto_configure')).evaluate(context)
+    auto_activate = IfCondition(LaunchConfiguration('auto_activate')).evaluate(context)
+    # auto_configure: configure an unconfigured node. auto_activate: activate an inactive
+    # node, whoever configured it.
+    transitions = {}
+    if auto_configure:
+        transitions[State.PRIMARY_STATE_UNCONFIGURED] = Transition.TRANSITION_CONFIGURE
+    if auto_activate:
+        transitions[State.PRIMARY_STATE_INACTIVE] = Transition.TRANSITION_ACTIVATE
+    if not transitions:
+        return
+    goal = State.PRIMARY_STATE_ACTIVE if auto_activate else State.PRIMARY_STATE_INACTIVE
+
     node_name = node_action.node_name
     ros_node = get_ros_node(context)
     get_state = ros_node.create_client(GetState, '{}/get_state'.format(node_name))
     change_state = ros_node.create_client(ChangeState, '{}/change_state'.format(node_name))
-    auto_activate = IfCondition(LaunchConfiguration('auto_activate')).evaluate(context)
-    goal = State.PRIMARY_STATE_ACTIVE if auto_activate else State.PRIMARY_STATE_INACTIVE
     threading.Thread(
         target=_drive_lifecycle,
-        args=(context, node_name, get_state, change_state, goal),
+        args=(context, node_name, get_state, change_state, transitions, goal),
         daemon=True,
     ).start()
 
@@ -134,11 +144,10 @@ def generate_launch_description():
                     ('from_can_bus_fd', LaunchConfiguration('from_can_bus_topic'))],
         output='screen')
 
-    # Configures the node, and activates it unless auto_activate is false.
+    # Applies the transitions that auto_configure and auto_activate ask for.
     socket_can_receiver_lifecycle_poller = OpaqueFunction(
         function=_start_lifecycle_poller,
         args=[socket_can_receiver_node],
-        condition=IfCondition(LaunchConfiguration('auto_configure')),
     )
 
     return LaunchDescription([
