@@ -10,6 +10,7 @@
   <arg name="filters" default="0:0" />
   <arg name="use_bus_time" default="false" />
   <arg name="warn_on_receive_timeout" default="true" />
+  <arg name="poll_lifecycle_state" default="false" />
 
   <include file="$(find-pkg-share ros2_socketcan)/launch/socket_can_receiver.launch.py">
     <arg name="interface" value="$(var interface)" />
@@ -19,6 +20,7 @@
     <arg name="filters" value="$(var filters)" />
     <arg name="use_bus_time" value="$(var use_bus_time)" />
     <arg name="warn_on_receive_timeout" value="$(var warn_on_receive_timeout)" />
+    <arg name="poll_lifecycle_state" value="$(var poll_lifecycle_state)" />
   </include>
 
   <include file="$(find-pkg-share ros2_socketcan)/launch/socket_can_sender.launch.py">
@@ -27,6 +29,7 @@
     <arg name="enable_can_fd" value="$(var enable_can_fd)" />
     <arg name="enable_frame_loopback" value="$(var enable_frame_loopback)" />
     <arg name="to_can_bus_topic" value="$(var to_can_bus_topic)" />
+    <arg name="poll_lifecycle_state" value="$(var poll_lifecycle_state)" />
   </include>
 
 </launch>

@@ -19,21 +19,28 @@ import threading
 import time
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import (DeclareLaunchArgument, EmitEvent, GroupAction,
+                            OpaqueFunction, RegisterEventHandler)
 from launch.conditions import IfCondition, UnlessCondition
+from launch.event_handlers import OnProcessStart
+from launch.events import matches_action
 import launch.logging
 from launch.substitutions import LaunchConfiguration, TextSubstitution
 from launch_ros.actions import LifecycleNode
+from launch_ros.event_handlers import OnStateTransition
+from launch_ros.events.lifecycle import ChangeState
 from launch_ros.ros_adapters import get_ros_node
 from lifecycle_msgs.msg import State, Transition
-from lifecycle_msgs.srv import ChangeState, GetState
+from lifecycle_msgs.srv import ChangeState as ChangeStateSrv
+from lifecycle_msgs.srv import GetState
 
-# The lifecycle transitions are driven by polling get_state and calling change_state with a
-# timeout, instead of chaining them on transition events. A transition event, and a service
-# response, can be lost when the node handles a request before it has discovered the readers
-# of this launch process, which happens when many processes start at once. An event-driven
-# chain then never requests the activation, and the node silently stays inactive. Reading
-# the state back before each step makes the sequence recover from such a loss.
+# Used when poll_lifecycle_state is true. The lifecycle transitions are then requested by
+# polling get_state and calling change_state with a timeout, instead of being chained on
+# transition events. A transition event, and a service response, can be lost when the node
+# handles a request before it has discovered the readers of this launch process, which
+# happens when many processes start at once. The event-driven chain then never requests the
+# activation, and the node silently stays inactive. Reading the state back before each step
+# makes the sequence recover from such a loss.
 CALL_TIMEOUT_SEC = 1.0  # how long to wait for one service response
 POLL_INTERVAL_SEC = 0.2  # interval between get_state polls
 RESEND_INTERVAL_SEC = 5.0  # the same transition is not requested again within this time
@@ -81,7 +88,7 @@ def _drive_lifecycle(context, node_name, get_state, change_state, transitions, g
             now - last_sent.get(transition_id, float('-inf')) >= RESEND_INTERVAL_SEC
         ):
             last_sent[transition_id] = now
-            request = ChangeState.Request()
+            request = ChangeStateSrv.Request()
             request.transition.id = transition_id
             result = _call(change_state, request, CALL_TIMEOUT_SEC)
             if result is not None and not result.success:
@@ -117,7 +124,7 @@ def _start_lifecycle_poller(context, node_action):
     node_name = node_action.node_name
     ros_node = get_ros_node(context)
     get_state = ros_node.create_client(GetState, '{}/get_state'.format(node_name))
-    change_state = ros_node.create_client(ChangeState, '{}/change_state'.format(node_name))
+    change_state = ros_node.create_client(ChangeStateSrv, '{}/change_state'.format(node_name))
     threading.Thread(
         target=_drive_lifecycle,
         args=(context, node_name, get_state, change_state, transitions, goal),
@@ -144,10 +151,53 @@ def generate_launch_description():
                     ('from_can_bus_fd', LaunchConfiguration('from_can_bus_topic'))],
         output='screen')
 
-    # Applies the transitions that auto_configure and auto_activate ask for.
+    socket_can_receiver_configure_event_handler = RegisterEventHandler(
+        event_handler=OnProcessStart(
+            target_action=socket_can_receiver_node,
+            on_start=[
+                EmitEvent(
+                    event=ChangeState(
+                        lifecycle_node_matcher=matches_action(socket_can_receiver_node),
+                        transition_id=Transition.TRANSITION_CONFIGURE,
+                    ),
+                ),
+            ],
+        ),
+        condition=IfCondition(LaunchConfiguration('auto_configure')),
+    )
+
+    socket_can_receiver_activate_event_handler = RegisterEventHandler(
+        event_handler=OnStateTransition(
+            target_lifecycle_node=socket_can_receiver_node,
+            start_state='configuring',
+            goal_state='inactive',
+            entities=[
+                EmitEvent(
+                    event=ChangeState(
+                        lifecycle_node_matcher=matches_action(socket_can_receiver_node),
+                        transition_id=Transition.TRANSITION_ACTIVATE,
+                    ),
+                ),
+            ],
+        ),
+        condition=IfCondition(LaunchConfiguration('auto_activate')),
+    )
+
+    # By default the transitions are chained on lifecycle transition events.
+    socket_can_receiver_event_handlers = GroupAction(
+        actions=[
+            socket_can_receiver_configure_event_handler,
+            socket_can_receiver_activate_event_handler,
+        ],
+        scoped=False,
+        condition=UnlessCondition(LaunchConfiguration('poll_lifecycle_state')),
+    )
+
+    # With poll_lifecycle_state, they are requested by polling the node state instead.
     socket_can_receiver_lifecycle_poller = OpaqueFunction(
         function=_start_lifecycle_poller,
         args=[socket_can_receiver_node],
+        condition=IfCondition(LaunchConfiguration('poll_lifecycle_state')),
     )
 
     return LaunchDescription([
@@ -185,10 +235,16 @@ def generate_launch_description():
                                           'man1/candump.1.html'),
         DeclareLaunchArgument('auto_configure', default_value='true'),
         DeclareLaunchArgument('auto_activate', default_value='true'),
+        DeclareLaunchArgument('poll_lifecycle_state', default_value='false',
+                              description='Request the lifecycle transitions by polling the '
+                                          'node state instead of waiting for transition '
+                                          'events. A lost transition event or service '
+                                          'response then does not leave the node inactive.'),
         DeclareLaunchArgument('from_can_bus_topic', default_value='from_can_bus_fd',
                               condition=IfCondition(LaunchConfiguration('enable_can_fd'))),
         DeclareLaunchArgument('from_can_bus_topic', default_value='from_can_bus',
                               condition=UnlessCondition(LaunchConfiguration('enable_can_fd'))),
         socket_can_receiver_node,
+        socket_can_receiver_event_handlers,
         socket_can_receiver_lifecycle_poller,
     ])
