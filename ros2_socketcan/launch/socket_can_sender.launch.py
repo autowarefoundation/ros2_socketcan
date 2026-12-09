@@ -42,13 +42,19 @@ from lifecycle_msgs.srv import GetState
 # activation, and the node silently stays inactive. Reading the state back before each step
 # makes the sequence recover from such a loss.
 CALL_TIMEOUT_SEC = 1.0  # how long to wait for one service response
+MAX_GET_STATE_TIMEOUT_SEC = 8.0  # the get_state wait is doubled after each timeout, up to this
 POLL_INTERVAL_SEC = 0.2  # interval between get_state polls
 RESEND_INTERVAL_SEC = 5.0  # the same transition is not requested again within this time
 REPORT_INTERVAL_SEC = 10.0  # interval of the warning while the goal state is not reached
 
 
 def _call(client, request, timeout_sec):
-    """Call a service and return the response, or None if it did not arrive in time."""
+    """
+    Call a service and return the response, or None if it did not arrive in time.
+
+    None is also returned at once when the service is not available. The caller polls, so it
+    is the caller that waits for the service to appear.
+    """
     if not client.service_is_ready():
         return None
     done = threading.Event()
@@ -67,12 +73,23 @@ def _drive_lifecycle(context, node_name, get_state, change_state, transitions, g
     """Request transitions until the node reaches the goal state or the launch shuts down."""
     logger = launch.logging.get_logger('ros2_socketcan.lifecycle')
     last_sent = {}
+    get_state_timeout_sec = CALL_TIMEOUT_SEC
     started = last_report = time.monotonic()
 
     while not context.is_shutdown:
-        response = _call(get_state, GetState.Request(), CALL_TIMEOUT_SEC)
-        state = response.current_state.id if response is not None else None
-        label = response.current_state.label if response is not None else 'no response'
+        ready = get_state.service_is_ready() and change_state.service_is_ready()
+        response = None
+        if ready:
+            response = _call(get_state, GetState.Request(), get_state_timeout_sec)
+        if response is not None:
+            state, label = response.current_state.id, response.current_state.label
+        else:
+            state, label = None, 'no response' if ready else 'service not available'
+            if ready:
+                # A slow node answers late. Wait longer the next time, or its answers would
+                # be discarded again and again.
+                get_state_timeout_sec = min(
+                    get_state_timeout_sec * 2.0, MAX_GET_STATE_TIMEOUT_SEC)
         now = time.monotonic()
 
         if state == goal:
@@ -87,10 +104,12 @@ def _drive_lifecycle(context, node_name, get_state, change_state, transitions, g
             transition_id is not None and
             now - last_sent.get(transition_id, float('-inf')) >= RESEND_INTERVAL_SEC
         ):
-            last_sent[transition_id] = now
             request = ChangeStateSrv.Request()
             request.transition.id = transition_id
+            # The response is not needed to go on, so this wait stays short: the state read
+            # next tells what the node did with the request.
             result = _call(change_state, request, CALL_TIMEOUT_SEC)
+            last_sent[transition_id] = time.monotonic()
             if result is not None and not result.success:
                 logger.warning(
                     "'{}' did not accept transition {}".format(node_name, transition_id))
@@ -106,8 +125,21 @@ def _drive_lifecycle(context, node_name, get_state, change_state, transitions, g
         time.sleep(POLL_INTERVAL_SEC)
 
 
-def _start_lifecycle_poller(context, node_action):
-    """Start a thread that applies the transitions the launch arguments ask for."""
+def _start_lifecycle_poller(context, node_action, transitions, goal):
+    """Start the thread that requests the transitions. Called when the process has started."""
+    node_name = node_action.node_name
+    ros_node = get_ros_node(context)
+    get_state = ros_node.create_client(GetState, '{}/get_state'.format(node_name))
+    change_state = ros_node.create_client(ChangeStateSrv, '{}/change_state'.format(node_name))
+    threading.Thread(
+        target=_drive_lifecycle,
+        args=(context, node_name, get_state, change_state, transitions, goal),
+        daemon=True,
+    ).start()
+
+
+def _register_lifecycle_poller(context, node_action):
+    """Read the launch arguments and start the poller once the node process has started."""
     auto_configure = IfCondition(LaunchConfiguration('auto_configure')).evaluate(context)
     auto_activate = IfCondition(LaunchConfiguration('auto_activate')).evaluate(context)
     # auto_configure: configure an unconfigured node. auto_activate: activate an inactive
@@ -121,15 +153,18 @@ def _start_lifecycle_poller(context, node_action):
         return
     goal = State.PRIMARY_STATE_ACTIVE if auto_activate else State.PRIMARY_STATE_INACTIVE
 
-    node_name = node_action.node_name
-    ros_node = get_ros_node(context)
-    get_state = ros_node.create_client(GetState, '{}/get_state'.format(node_name))
-    change_state = ros_node.create_client(ChangeStateSrv, '{}/change_state'.format(node_name))
-    threading.Thread(
-        target=_drive_lifecycle,
-        args=(context, node_name, get_state, change_state, transitions, goal),
-        daemon=True,
-    ).start()
+    # The arguments are read here, in the scope of this launch file. The poller itself starts
+    # with the process, so that the elapsed time and the warnings do not count the time the
+    # launch process takes to start it.
+    return [RegisterEventHandler(
+        OnProcessStart(
+            target_action=node_action,
+            on_start=[OpaqueFunction(
+                function=_start_lifecycle_poller,
+                args=[node_action, transitions, goal],
+            )],
+        ),
+    )]
 
 
 def generate_launch_description():
@@ -193,7 +228,7 @@ def generate_launch_description():
 
     # With poll_lifecycle_state, they are requested by polling the node state instead.
     socket_can_sender_lifecycle_poller = OpaqueFunction(
-        function=_start_lifecycle_poller,
+        function=_register_lifecycle_poller,
         args=[socket_can_sender_node],
         condition=IfCondition(LaunchConfiguration('poll_lifecycle_state')),
     )
