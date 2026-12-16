@@ -192,6 +192,42 @@ TYPED_TEST_P(AutoLifecycle, accepts_a_manual_configure_before_it_spins)
   EXPECT_EQ(this->spin_until(node, State::PRIMARY_STATE_ACTIVE), State::PRIMARY_STATE_ACTIVE);
 }
 
+// A transition requested by hand before the node spins is kept. The automatic transition
+// that is still pending must not undo it.
+TYPED_TEST_P(AutoLifecycle, keeps_a_manual_deactivate_before_it_spins)
+{
+  if (!this->require_vcan0()) {
+    GTEST_SKIP() << "vcan0 is not available";
+  }
+  auto node = this->make_node(false, true);
+  ASSERT_EQ(node->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(node->activate().id(), State::PRIMARY_STATE_ACTIVE);
+  ASSERT_EQ(node->deactivate().id(), State::PRIMARY_STATE_INACTIVE);
+  EXPECT_EQ(this->spin_for_a_while(node), State::PRIMARY_STATE_INACTIVE);
+}
+
+TYPED_TEST_P(AutoLifecycle, keeps_a_manual_cleanup_before_it_spins)
+{
+  if (!this->require_vcan0()) {
+    GTEST_SKIP() << "vcan0 is not available";
+  }
+  auto node = this->make_node(true, false);
+  ASSERT_EQ(node->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(node->cleanup().id(), State::PRIMARY_STATE_UNCONFIGURED);
+  EXPECT_EQ(this->spin_for_a_while(node), State::PRIMARY_STATE_UNCONFIGURED);
+}
+
+TYPED_TEST_P(AutoLifecycle, keeps_a_manual_cleanup_before_it_spins_with_both_parameters)
+{
+  if (!this->require_vcan0()) {
+    GTEST_SKIP() << "vcan0 is not available";
+  }
+  auto node = this->make_node(true, true);
+  ASSERT_EQ(node->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(node->cleanup().id(), State::PRIMARY_STATE_UNCONFIGURED);
+  EXPECT_EQ(this->spin_for_a_while(node), State::PRIMARY_STATE_UNCONFIGURED);
+}
+
 // A configure that fails is not retried. This test needs no CAN interface.
 TYPED_TEST_P(AutoLifecycle, stays_unconfigured_when_the_interface_is_missing)
 {
@@ -207,5 +243,8 @@ REGISTER_TYPED_TEST_SUITE_P(
   auto_activate_alone_activates_after_a_manual_configure,
   activates_again_after_cleanup_and_configure,
   accepts_a_manual_configure_before_it_spins,
+  keeps_a_manual_deactivate_before_it_spins,
+  keeps_a_manual_cleanup_before_it_spins,
+  keeps_a_manual_cleanup_before_it_spins_with_both_parameters,
   stays_unconfigured_when_the_interface_is_missing);
 INSTANTIATE_TYPED_TEST_SUITE_P(SocketCan, AutoLifecycle, NodeTypes, );

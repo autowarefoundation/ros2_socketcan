@@ -88,6 +88,12 @@ LNI::CallbackReturn SocketCanSenderNode::on_configure(const lc::State & state)
 {
   (void)state;
 
+  // Whoever requests this transition, the automatic configure is no longer needed. If it
+  // stayed pending, it could configure the node again after a later cleanup.
+  if (auto_configure_timer_) {
+    auto_configure_timer_->cancel();
+  }
+
   try {
     sender_ = std::make_unique<SocketCanSender>(interface_, enable_fd_, enable_loopback_);
   } catch (const std::exception & ex) {
@@ -121,6 +127,13 @@ LNI::CallbackReturn SocketCanSenderNode::on_configure(const lc::State & state)
 LNI::CallbackReturn SocketCanSenderNode::on_activate(const lc::State & state)
 {
   (void)state;
+
+  // Whoever requests this transition, the automatic activation is no longer needed. If it
+  // stayed pending, it could activate the node again after a later deactivate.
+  if (auto_activate_timer_) {
+    auto_activate_timer_->cancel();
+  }
+
   RCLCPP_DEBUG(this->get_logger(), "Sender activated.");
   return LNI::CallbackReturn::SUCCESS;
 }
