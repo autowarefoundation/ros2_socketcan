@@ -105,7 +105,20 @@ protected:
     return node->get_current_state().id();
   }
 
+  // Counts the configure transitions of the node. The node classes are final, so the
+  // transition callback is replaced by one that counts and then runs the one of the node.
+  void count_configure_attempts(const std::shared_ptr<NodeT> & node)
+  {
+    auto * raw_node = node.get();
+    node->register_on_configure(
+      [this, raw_node](const rclcpp_lifecycle::State & state) {
+        ++configure_attempts_;
+        return raw_node->on_configure(state);
+      });
+  }
+
   rclcpp::executors::SingleThreadedExecutor executor_;
+  int configure_attempts_{0};
 };
 
 using NodeTypes = ::testing::Types<
@@ -188,8 +201,11 @@ TYPED_TEST_P(AutoLifecycle, accepts_a_manual_configure_before_it_spins)
     GTEST_SKIP() << "vcan0 is not available";
   }
   auto node = this->make_node(true, true);
+  this->count_configure_attempts(node);
   EXPECT_EQ(node->configure().id(), State::PRIMARY_STATE_INACTIVE);
   EXPECT_EQ(this->spin_until(node, State::PRIMARY_STATE_ACTIVE), State::PRIMARY_STATE_ACTIVE);
+  EXPECT_EQ(this->spin_for_a_while(node), State::PRIMARY_STATE_ACTIVE);
+  EXPECT_EQ(this->configure_attempts_, 1);
 }
 
 // A transition requested by hand before the node spins is kept. The automatic transition
@@ -212,9 +228,11 @@ TYPED_TEST_P(AutoLifecycle, keeps_a_manual_cleanup_before_it_spins)
     GTEST_SKIP() << "vcan0 is not available";
   }
   auto node = this->make_node(true, false);
+  this->count_configure_attempts(node);
   ASSERT_EQ(node->configure().id(), State::PRIMARY_STATE_INACTIVE);
   ASSERT_EQ(node->cleanup().id(), State::PRIMARY_STATE_UNCONFIGURED);
   EXPECT_EQ(this->spin_for_a_while(node), State::PRIMARY_STATE_UNCONFIGURED);
+  EXPECT_EQ(this->configure_attempts_, 1);
 }
 
 TYPED_TEST_P(AutoLifecycle, keeps_a_manual_cleanup_before_it_spins_with_both_parameters)
@@ -223,16 +241,21 @@ TYPED_TEST_P(AutoLifecycle, keeps_a_manual_cleanup_before_it_spins_with_both_par
     GTEST_SKIP() << "vcan0 is not available";
   }
   auto node = this->make_node(true, true);
+  this->count_configure_attempts(node);
   ASSERT_EQ(node->configure().id(), State::PRIMARY_STATE_INACTIVE);
   ASSERT_EQ(node->cleanup().id(), State::PRIMARY_STATE_UNCONFIGURED);
   EXPECT_EQ(this->spin_for_a_while(node), State::PRIMARY_STATE_UNCONFIGURED);
+  EXPECT_EQ(this->configure_attempts_, 1);
 }
 
-// A configure that fails is not retried. This test needs no CAN interface.
-TYPED_TEST_P(AutoLifecycle, stays_unconfigured_when_the_interface_is_missing)
+// A configure that fails is attempted once and is not retried. This test needs no CAN
+// interface.
+TYPED_TEST_P(AutoLifecycle, configures_once_when_the_interface_is_missing)
 {
   auto node = this->make_node(true, true, kMissingInterface);
+  this->count_configure_attempts(node);
   EXPECT_EQ(this->spin_for_a_while(node), State::PRIMARY_STATE_UNCONFIGURED);
+  EXPECT_EQ(this->configure_attempts_, 1);
 }
 
 REGISTER_TYPED_TEST_SUITE_P(
@@ -246,5 +269,5 @@ REGISTER_TYPED_TEST_SUITE_P(
   keeps_a_manual_deactivate_before_it_spins,
   keeps_a_manual_cleanup_before_it_spins,
   keeps_a_manual_cleanup_before_it_spins_with_both_parameters,
-  stays_unconfigured_when_the_interface_is_missing);
+  configures_once_when_the_interface_is_missing);
 INSTANTIATE_TYPED_TEST_SUITE_P(SocketCan, AutoLifecycle, NodeTypes, );
