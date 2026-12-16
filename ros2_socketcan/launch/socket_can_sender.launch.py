@@ -20,6 +20,7 @@ from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration, TextSubstitution
 from launch_ros.actions import LifecycleNode
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -36,8 +37,10 @@ def generate_launch_description():
             LaunchConfiguration('timeout_sec'),
             # The node runs these transitions itself. Requests from this launch process
             # could be lost while the node is still discovering it.
-            'auto_configure': LaunchConfiguration('auto_configure'),
-            'auto_activate': LaunchConfiguration('auto_activate'),
+            'auto_configure': ParameterValue(
+                LaunchConfiguration('auto_configure'), value_type=bool),
+            'auto_activate': ParameterValue(
+                LaunchConfiguration('auto_activate'), value_type=bool),
         }],
         remappings=[('to_can_bus', LaunchConfiguration('to_can_bus_topic')),
                     ('to_can_bus_fd', LaunchConfiguration('to_can_bus_topic'))],
