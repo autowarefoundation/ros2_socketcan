@@ -24,6 +24,7 @@
 #include <pthread.h>
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -67,6 +68,41 @@ SocketCanReceiverNode::SocketCanReceiverNode(rclcpp::NodeOptions options)
   RCLCPP_INFO(
     this->get_logger(), "warn on receive timeout: %s",
     warn_on_receive_timeout_ ? "true" : "false");
+
+  // The node can configure and activate itself, so that no message between another process
+  // and this node is needed to start it. Such a message can be lost while the processes
+  // are still discovering each other.
+  auto_configure_ = this->declare_parameter<bool>("auto_configure", false);
+  auto_activate_ = this->declare_parameter<bool>("auto_activate", false);
+  RCLCPP_INFO(this->get_logger(), "auto configure: %s", auto_configure_ ? "true" : "false");
+  RCLCPP_INFO(this->get_logger(), "auto activate: %s", auto_activate_ ? "true" : "false");
+  if (auto_configure_) {
+    // A transition cannot run in the constructor, so it runs once the node spins.
+    auto_configure_timer_ = this->create_wall_timer(
+      std::chrono::seconds(0), std::bind(&SocketCanReceiverNode::auto_configure, this));
+  }
+}
+
+void SocketCanReceiverNode::auto_configure()
+{
+  auto_configure_timer_->cancel();
+  if (this->get_current_state().id() != State::PRIMARY_STATE_UNCONFIGURED) {
+    return;
+  }
+  if (this->configure().id() != State::PRIMARY_STATE_INACTIVE) {
+    RCLCPP_ERROR(this->get_logger(), "auto_configure failed, the node stays unconfigured.");
+  }
+}
+
+void SocketCanReceiverNode::auto_activate()
+{
+  auto_activate_timer_->cancel();
+  if (this->get_current_state().id() != State::PRIMARY_STATE_INACTIVE) {
+    return;
+  }
+  if (this->activate().id() != State::PRIMARY_STATE_ACTIVE) {
+    RCLCPP_ERROR(this->get_logger(), "auto_activate failed, the node stays inactive.");
+  }
 }
 
 SocketCanReceiverNode::~SocketCanReceiverNode()
@@ -86,6 +122,12 @@ void SocketCanReceiverNode::stop_receiver_thread()
 LNI::CallbackReturn SocketCanReceiverNode::on_configure(const lc::State & state)
 {
   (void)state;
+
+  // Whoever requests this transition, the automatic configure is no longer needed. If it
+  // stayed pending, it could configure the node again after a later cleanup.
+  if (auto_configure_timer_) {
+    auto_configure_timer_->cancel();
+  }
 
   try {
     receiver_ = std::make_unique<SocketCanReceiver>(interface_, enable_fd_);
@@ -121,12 +163,24 @@ LNI::CallbackReturn SocketCanReceiverNode::on_configure(const lc::State & state)
 #endif
   set_thread_name(*receiver_thread_, "rx:" + interface_);
 
+  if (auto_activate_) {
+    // The node is inactive only after this callback returns, so the activation runs next.
+    auto_activate_timer_ = this->create_wall_timer(
+      std::chrono::seconds(0), std::bind(&SocketCanReceiverNode::auto_activate, this));
+  }
+
   return LNI::CallbackReturn::SUCCESS;
 }
 
 LNI::CallbackReturn SocketCanReceiverNode::on_activate(const lc::State & state)
 {
   (void)state;
+
+  // Whoever requests this transition, the automatic activation is no longer needed. If it
+  // stayed pending, it could activate the node again after a later deactivate.
+  if (auto_activate_timer_) {
+    auto_activate_timer_->cancel();
+  }
 
   if (!enable_fd_) {
     frames_pub_->on_activate();

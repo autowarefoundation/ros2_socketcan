@@ -103,6 +103,14 @@ if(BUILD_TESTING)
     test/node_destruction.cpp)
   target_compile_features(${PROJECT_NAME}_node_destruction_test PRIVATE cxx_std_17)
   target_link_libraries(${PROJECT_NAME}_node_destruction_test socket_can_receiver_node)
+
+  ament_add_gtest(${PROJECT_NAME}_auto_lifecycle_test
+    test/gtest_main.cpp
+    test/auto_lifecycle.cpp)
+  target_compile_features(${PROJECT_NAME}_auto_lifecycle_test PRIVATE cxx_std_17)
+  target_link_libraries(${PROJECT_NAME}_auto_lifecycle_test
+    socket_can_receiver_node
+    socket_can_sender_node)
 endif()
 
 ament_auto_package(INSTALL_TO_SHARE

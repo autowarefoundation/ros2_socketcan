@@ -74,6 +74,14 @@ public:
   void on_fd_frame(const ros2_socketcan_msgs::msg::FdFrame::SharedPtr msg);
 
 private:
+  /// \brief Configure the node, if it is still unconfigured. Runs once, when the node starts
+  /// to spin, if the auto_configure parameter is true.
+  void auto_configure();
+
+  /// \brief Activate the node, if it is inactive. Runs after each successful configure
+  /// transition, if the auto_activate parameter is true.
+  void auto_activate();
+
   std::string interface_;
   bool enable_fd_;
   bool enable_loopback_;
@@ -81,6 +89,10 @@ private:
   rclcpp::Subscription<ros2_socketcan_msgs::msg::FdFrame>::SharedPtr fd_frames_sub_;
   std::unique_ptr<SocketCanSender> sender_;
   std::chrono::nanoseconds timeout_ns_;
+  bool auto_configure_;
+  bool auto_activate_;
+  rclcpp::TimerBase::SharedPtr auto_configure_timer_;
+  rclcpp::TimerBase::SharedPtr auto_activate_timer_;
 };
 }  // namespace socketcan
 }  // namespace drivers

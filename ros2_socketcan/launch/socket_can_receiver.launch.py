@@ -16,16 +16,11 @@
 
 
 from launch import LaunchDescription
-from launch.actions import (DeclareLaunchArgument, EmitEvent,
-                            RegisterEventHandler)
+from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition, UnlessCondition
-from launch.event_handlers import OnProcessStart
-from launch.events import matches_action
 from launch.substitutions import LaunchConfiguration, TextSubstitution
 from launch_ros.actions import LifecycleNode
-from launch_ros.event_handlers import OnStateTransition
-from launch_ros.events.lifecycle import ChangeState
-from lifecycle_msgs.msg import Transition
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -42,42 +37,16 @@ def generate_launch_description():
             'filters': LaunchConfiguration('filters'),
             'use_bus_time': LaunchConfiguration('use_bus_time'),
             'warn_on_receive_timeout': LaunchConfiguration('warn_on_receive_timeout'),
+            # The node runs these transitions itself. Requests from this launch process
+            # could be lost while the node is still discovering it.
+            'auto_configure': ParameterValue(
+                LaunchConfiguration('auto_configure'), value_type=bool),
+            'auto_activate': ParameterValue(
+                LaunchConfiguration('auto_activate'), value_type=bool),
         }],
         remappings=[('from_can_bus', LaunchConfiguration('from_can_bus_topic')),
                     ('from_can_bus_fd', LaunchConfiguration('from_can_bus_topic'))],
         output='screen')
-
-    socket_can_receiver_configure_event_handler = RegisterEventHandler(
-        event_handler=OnProcessStart(
-            target_action=socket_can_receiver_node,
-            on_start=[
-                EmitEvent(
-                    event=ChangeState(
-                        lifecycle_node_matcher=matches_action(socket_can_receiver_node),
-                        transition_id=Transition.TRANSITION_CONFIGURE,
-                    ),
-                ),
-            ],
-        ),
-        condition=IfCondition(LaunchConfiguration('auto_configure')),
-    )
-
-    socket_can_receiver_activate_event_handler = RegisterEventHandler(
-        event_handler=OnStateTransition(
-            target_lifecycle_node=socket_can_receiver_node,
-            start_state='configuring',
-            goal_state='inactive',
-            entities=[
-                EmitEvent(
-                    event=ChangeState(
-                        lifecycle_node_matcher=matches_action(socket_can_receiver_node),
-                        transition_id=Transition.TRANSITION_ACTIVATE,
-                    ),
-                ),
-            ],
-        ),
-        condition=IfCondition(LaunchConfiguration('auto_activate')),
-    )
 
     return LaunchDescription([
         DeclareLaunchArgument('interface', default_value='can0'),
@@ -112,13 +81,14 @@ def generate_launch_description():
                                           '\tFor more information about syntax check: '
                                           'https://manpages.ubuntu.com/manpages/jammy/'
                                           'man1/candump.1.html'),
-        DeclareLaunchArgument('auto_configure', default_value='true'),
-        DeclareLaunchArgument('auto_activate', default_value='true'),
+        DeclareLaunchArgument('auto_configure', default_value='true',
+                              description='The node configures itself when it starts.'),
+        DeclareLaunchArgument('auto_activate', default_value='true',
+                              description='The node activates itself after each successful '
+                                          'configure transition.'),
         DeclareLaunchArgument('from_can_bus_topic', default_value='from_can_bus_fd',
                               condition=IfCondition(LaunchConfiguration('enable_can_fd'))),
         DeclareLaunchArgument('from_can_bus_topic', default_value='from_can_bus',
                               condition=UnlessCondition(LaunchConfiguration('enable_can_fd'))),
         socket_can_receiver_node,
-        socket_can_receiver_configure_event_handler,
-        socket_can_receiver_activate_event_handler,
     ])
